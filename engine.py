@@ -216,9 +216,14 @@ def run_engine():
         try:
             manage_open_positions()
             
+            # Start cycle timer
+            cycle_start = time.time()
+            symbols_scanned = 0
+            
             for symbol in DYNAMIC_WATCHLIST:
                 time.sleep(1)
                 walls = fetcher.fetch_live_walls(symbol)
+                symbols_scanned += 1
                 if not walls: continue
                     
                 spot = walls[0]['SPOT']
@@ -240,11 +245,18 @@ def run_engine():
                         if abs(spot - ce_wall['WALL_STRIKE']) / spot <= PROXIMITY_THRESHOLD: 
                             process_signal(symbol, spot, "SELL")
             
+            # THE NEW HEARTBEAT LOGIC:
+            cycle_time = round(time.time() - cycle_start, 1)
+            ts = datetime.datetime.now().strftime("%H:%M:%S")
+            open_count = len(get_open_positions())
+            print(f"[{ts}] Scan complete in {cycle_time}s | Scanned: {symbols_scanned} | Open Pos: {open_count} | Cap: ₹{AVAILABLE_CAPITAL:,.2f}")
+            
             time.sleep(60) 
             
         except KeyboardInterrupt:
             break
         except Exception as e:
+            print(f"[ERROR] Cycle failed: {e}")
             time.sleep(10)
 
 if __name__ == "__main__":
