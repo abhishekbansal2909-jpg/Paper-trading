@@ -153,13 +153,11 @@ def manage_open_positions():
 
             if not tsl_active and mfe_pct >= dynamic_tsl_activation:
                 tsl_active = 1
-                print(f"[TSL ACTIVATED] {symbol} crossed ATR threshold.")
+                print(f"\n[TSL ACTIVATED] {symbol} crossed ATR threshold.")
                 db_update_needed = True
             
             if tsl_active:
                 calculated_tsl_stop = mfe_pct - dynamic_tsl_trail
-                # We store stops as negative numbers relative to entry (e.g., -0.02 means 2% loss limit)
-                # If calculated_tsl_stop is positive, we are locking in profit.
                 if calculated_tsl_stop > current_stop_pct:
                     current_stop_pct = calculated_tsl_stop
                     db_update_needed = True
@@ -174,13 +172,13 @@ def manage_open_positions():
                 net_pnl = gross_pnl - fees
                 
                 reason = "TSL HIT" if tsl_active else "STOPPED OUT"
-                print(f"[{reason}] {symbol} exited at ₹{spot:.2f} | Net PnL: ₹{net_pnl:.2f}")
+                print(f"\n[{reason}] {symbol} exited at ₹{spot:.2f} | Net PnL: ₹{net_pnl:.2f}")
                 
                 close_trade_in_db(trade_id, spot, net_pnl)
                 AVAILABLE_CAPITAL += (entry_price * qty * 0.20) + net_pnl
                 
         except Exception as e:
-            print(f"Error managing position {symbol}: {e}")
+            print(f"\nError managing position {symbol}: {e}")
 
 # ---------------------------------------------------------
 # 4. ENTRY EXECUTION
@@ -195,7 +193,7 @@ def process_signal(ticker, entry_price, direction):
     margin_required = qty * entry_price * 0.20 
     
     if margin_required > AVAILABLE_CAPITAL:
-        print(f"Insufficient capital for {ticker}.")
+        print(f"\nInsufficient capital for {ticker}.")
         return
 
     # Fetch ATR for dynamic stop (fallback to 2% if YF fails)
@@ -222,8 +220,12 @@ def run_engine():
             
             for symbol in DYNAMIC_WATCHLIST:
                 time.sleep(1)
-                walls = fetcher.fetch_live_walls(symbol)
                 symbols_scanned += 1
+                
+                # --- LIVE INLINE TELEMETRY ---
+                print(f"🔍 [{symbols_scanned}/{len(DYNAMIC_WATCHLIST)}] Fetching OI for {symbol}...      ", end="\r", flush=True)
+                
+                walls = fetcher.fetch_live_walls(symbol)
                 if not walls: continue
                     
                 spot = walls[0]['SPOT']
@@ -237,15 +239,19 @@ def run_engine():
                     dte, total_oi = pe_wall.get('DAYS_TO_EXPIRY', 0), pe_wall.get('TOTAL_TYPE_OI', 1)
                     if (MIN_DTE <= dte <= MAX_DTE) and ((pe_wall.get('WALL_OI', 0) / total_oi if total_oi > 0 else 0) >= MIN_CHAIN_CONCENTRATION):
                         if abs(spot - pe_wall['WALL_STRIKE']) / spot <= PROXIMITY_THRESHOLD: 
+                            print(f"\n⚡ SIGNAL FOUND: {symbol} PE Wall at {pe_wall['WALL_STRIKE']}")
                             process_signal(symbol, spot, "BUY")
                             
                 if ce_wall:
                     dte, total_oi = ce_wall.get('DAYS_TO_EXPIRY', 0), ce_wall.get('TOTAL_TYPE_OI', 1)
                     if (MIN_DTE <= dte <= MAX_DTE) and ((ce_wall.get('WALL_OI', 0) / total_oi if total_oi > 0 else 0) >= MIN_CHAIN_CONCENTRATION):
                         if abs(spot - ce_wall['WALL_STRIKE']) / spot <= PROXIMITY_THRESHOLD: 
+                            print(f"\n⚡ SIGNAL FOUND: {symbol} CE Wall at {ce_wall['WALL_STRIKE']}")
                             process_signal(symbol, spot, "SELL")
             
-            # THE NEW HEARTBEAT LOGIC:
+            print("") # Drop down a line so the heartbeat doesn't overwrite the inline tracker
+            
+            # HEARTBEAT LOGIC:
             cycle_time = round(time.time() - cycle_start, 1)
             ts = datetime.datetime.now().strftime("%H:%M:%S")
             open_count = len(get_open_positions())
@@ -256,12 +262,11 @@ def run_engine():
         except KeyboardInterrupt:
             break
         except Exception as e:
-            print(f"[ERROR] Cycle failed: {e}")
+            print(f"\n[ERROR] Cycle failed: {e}")
             time.sleep(10)
 
 if __name__ == "__main__":
     conn = sqlite3.connect("paper_trades.db")
-    # Upgraded schema to include atr_pct
     conn.execute('''CREATE TABLE IF NOT EXISTS trades (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         symbol TEXT, direction TEXT, qty INTEGER, 
