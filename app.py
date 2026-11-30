@@ -2,10 +2,53 @@ import streamlit as st
 import sqlite3
 import pandas as pd
 import os
+import calendar
+from datetime import datetime, date, timedelta
 
 st.set_page_config(page_title="V11 Quant Dashboard", layout="wide")
 
 st.title("📈 V11 Engine Command Center")
+
+# --- 0. DTE & ENGINE SCHEDULE (22 to 8 DTE WINDOW) ---
+def get_last_tuesday(year, month):
+    last_day = calendar.monthrange(year, month)[1]
+    d = date(year, month, last_day)
+    while d.weekday() != 1:  # 1 = Tuesday
+        d -= timedelta(days=1)
+    return d
+
+today = datetime.now().date()
+expiry_date = get_last_tuesday(today.year, today.month)
+dte = (expiry_date - today).days
+
+# If we are past the 8 DTE cutoff for this month, roll over to next month's cycle
+if dte < 8:
+    next_month = today.month + 1 if today.month < 12 else 1
+    next_year = today.year if today.month < 12 else today.year + 1
+    expiry_date = get_last_tuesday(next_year, next_month)
+    dte = (expiry_date - today).days
+
+window_start = expiry_date - timedelta(days=22)
+window_end = expiry_date - timedelta(days=8)
+is_active_window = 8 <= dte <= 22
+
+st.subheader("🗓️ Cycle Schedule & DTE Window")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Target Expiry", expiry_date.strftime("%d %b %Y"))
+c2.metric("Current DTE", f"{dte} Days")
+c3.metric("Active Window (22–8 DTE)", f"{window_start.strftime('%d %b')} – {window_end.strftime('%d %b')}")
+c4.metric("Engine Status", "🟢 ACTIVE" if is_active_window else "⏸️ STANDBY")
+
+if is_active_window:
+    st.success(f"**ACTIVE WINDOW:** Today is **{dte} DTE**. Refresh your Kite token and run the engine today!")
+else:
+    days_to_wait = (window_start - today).days
+    st.info(
+        f"**STANDBY MODE:** No need to refresh Kite tokens today. "
+        f"Start the engine on **{window_start.strftime('%A, %d %b %Y')}** (in **{days_to_wait} days**)."
+    )
+
+st.divider()
 
 # --- 1. TOKEN BRIDGE ---
 with st.expander("🔑 Daily API Authorization", expanded=False):
@@ -66,4 +109,3 @@ try:
         st.warning("Database 'paper_trades.db' not found. It will be created when the engine finds its first trade.")
 except Exception as e:
     st.error(f"Error reading database: {e}")
-
