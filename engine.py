@@ -45,9 +45,31 @@ def get_lot_size(symbol):
 # ---------------------------------------------------------
 # 2. DATABASE OPERATIONS
 # ---------------------------------------------------------
+def log_scan_to_db(symbol, scan_rows):
+    try:
+        conn = sqlite3.connect("paper_trades.db", timeout=10)
+        cursor = conn.cursor()
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        cursor.execute("DELETE FROM live_scan WHERE symbol = ?", (symbol,))
+        for r in scan_rows:
+            cursor.execute("""
+                INSERT INTO live_scan (
+                    symbol, option_type, spot, wall_strike, dist_pct,
+                    concentration_pct, dte, status, reason, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                symbol, r['option_type'], r['spot'], r['wall_strike'],
+                r['dist_pct'], r['concentration_pct'], r['dte'],
+                r['status'], r['reason'], ts
+            ))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"\n[SCAN DB ERROR] {symbol}: {e}")
+
 def log_trade_to_db(ticker, direction, qty, entry_price, atr_pct, initial_stop_pct):
     try:
-        conn = sqlite3.connect("paper_trades.db")
+        conn = sqlite3.connect("paper_trades.db", timeout=10)
         cursor = conn.cursor()
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         
@@ -69,7 +91,7 @@ def log_trade_to_db(ticker, direction, qty, entry_price, atr_pct, initial_stop_p
 
 def get_open_positions():
     try:
-        conn = sqlite3.connect("paper_trades.db")
+        conn = sqlite3.connect("paper_trades.db", timeout=10)
         cursor = conn.cursor()
         cursor.execute("SELECT id, symbol, direction, qty, entry_price, atr_pct, current_stop_pct, mfe_pct, tsl_active FROM trades WHERE status = 'OPEN'")
         rows = cursor.fetchall()
@@ -81,7 +103,7 @@ def get_open_positions():
 
 def close_trade_in_db(trade_id, exit_price, pnl):
     try:
-        conn = sqlite3.connect("paper_trades.db")
+        conn = sqlite3.connect("paper_trades.db", timeout=10)
         cursor = conn.cursor()
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor.execute("""
@@ -97,7 +119,7 @@ def close_trade_in_db(trade_id, exit_price, pnl):
 
 def update_mfe_and_stop(trade_id, mfe_pct, current_stop_pct, tsl_active):
     try:
-        conn = sqlite3.connect("paper_trades.db")
+        conn = sqlite3.connect("paper_trades.db", timeout=10)
         cursor = conn.cursor()
         cursor.execute("""
             UPDATE trades 
@@ -226,28 +248,66 @@ def run_engine():
                 print(f"🔍 [{symbols_scanned}/{len(DYNAMIC_WATCHLIST)}] Fetching OI for {symbol}...      ", end="\r", flush=True)
                 
                 walls = fetcher.fetch_live_walls(symbol)
-                if not walls: continue
+                if not walls:
+                    log_scan_to_db(symbol, [{
+                        'option_type': '-', 'spot': 0.0, 'wall_strike': 0.0,
+                        'dist_pct': None, 'concentration_pct': 0.0, 'dte': 0,
+                        'status': 'IGNORED', 'reason': 'No valid wall (OI < 5000 or no data)'
+                    }])
+                    continue
                     
                 spot = walls[0]['SPOT']
                 pe_wall = next((w for w in walls if w['OPTION_TYP'] == 'PE'), None)
                 ce_wall = next((w for w in walls if w['OPTION_TYP'] == 'CE'), None)
                 
                 if pe_wall and ce_wall and (pe_wall['WALL_STRIKE'] == ce_wall['WALL_STRIKE']):
+                    dist_pct = round(abs(spot - pe_wall['WALL_STRIKE']) / spot * 100, 2) if spot > 0 else None
+                    log_scan_to_db(symbol, [{
+                        'option_type': 'PE/CE', 'spot': spot, 'wall_strike': pe_wall['WALL_STRIKE'],
+                        'dist_pct': dist_pct, 'concentration_pct': 0.0,
+                        'dte': pe_wall.get('DAYS_TO_EXPIRY', 0),
+                        'status': 'IGNORED', 'reason': 'PE & CE Wall on Same Strike'
+                    }])
                     continue
                 
-                if pe_wall:
-                    dte, total_oi = pe_wall.get('DAYS_TO_EXPIRY', 0), pe_wall.get('TOTAL_TYPE_OI', 1)
-                    if (MIN_DTE <= dte <= MAX_DTE) and ((pe_wall.get('WALL_OI', 0) / total_oi if total_oi > 0 else 0) >= MIN_CHAIN_CONCENTRATION):
-                        if abs(spot - pe_wall['WALL_STRIKE']) / spot <= PROXIMITY_THRESHOLD: 
-                            print(f"\n⚡ SIGNAL FOUND: {symbol} PE Wall at {pe_wall['WALL_STRIKE']}")
-                            process_signal(symbol, spot, "BUY")
-                            
-                if ce_wall:
-                    dte, total_oi = ce_wall.get('DAYS_TO_EXPIRY', 0), ce_wall.get('TOTAL_TYPE_OI', 1)
-                    if (MIN_DTE <= dte <= MAX_DTE) and ((ce_wall.get('WALL_OI', 0) / total_oi if total_oi > 0 else 0) >= MIN_CHAIN_CONCENTRATION):
-                        if abs(spot - ce_wall['WALL_STRIKE']) / spot <= PROXIMITY_THRESHOLD: 
-                            print(f"\n⚡ SIGNAL FOUND: {symbol} CE Wall at {ce_wall['WALL_STRIKE']}")
-                            process_signal(symbol, spot, "SELL")
+                scan_rows = []
+                for wall, opt_type, direction in [(pe_wall, 'PE', 'BUY'), (ce_wall, 'CE', 'SELL')]:
+                    if not wall:
+                        continue
+                    dte = wall.get('DAYS_TO_EXPIRY', 0)
+                    total_oi = wall.get('TOTAL_TYPE_OI', 1)
+                    conc = (wall.get('WALL_OI', 0) / total_oi) if total_oi > 0 else 0.0
+                    dist = abs(spot - wall['WALL_STRIKE']) / spot if spot > 0 else 999.0
+
+                    if not (MIN_DTE <= dte <= MAX_DTE):
+                        status = 'IGNORED'
+                        reason = f'DTE out of range ({dte}d)'
+                    elif conc < MIN_CHAIN_CONCENTRATION:
+                        status = 'IGNORED'
+                        reason = f'Low Concentration ({conc*100:.1f}% < 25%)'
+                    elif dist > PROXIMITY_THRESHOLD:
+                        gap = (dist - PROXIMITY_THRESHOLD) * 100
+                        status = 'WATCHING'
+                        reason = f'Wall Valid — {gap:.2f}% away from trigger'
+                    else:
+                        status = 'SIGNAL'
+                        reason = f'TRIGGERED ({direction})'
+                        print(f"\n⚡ SIGNAL FOUND: {symbol} {opt_type} Wall at {wall['WALL_STRIKE']}")
+                        process_signal(symbol, spot, direction)
+
+                    scan_rows.append({
+                        'option_type': opt_type,
+                        'spot': round(spot, 2),
+                        'wall_strike': wall['WALL_STRIKE'],
+                        'dist_pct': round(dist * 100, 2),
+                        'concentration_pct': round(conc * 100, 1),
+                        'dte': dte,
+                        'status': status,
+                        'reason': reason
+                    })
+
+                if scan_rows:
+                    log_scan_to_db(symbol, scan_rows)
             
             print("") # Drop down a line so the heartbeat doesn't overwrite the inline tracker
             
@@ -267,6 +327,7 @@ def run_engine():
 
 if __name__ == "__main__":
     conn = sqlite3.connect("paper_trades.db")
+    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute('''CREATE TABLE IF NOT EXISTS trades (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         symbol TEXT, direction TEXT, qty INTEGER, 
@@ -274,5 +335,17 @@ if __name__ == "__main__":
                         mfe_pct REAL, tsl_active INTEGER, 
                         status TEXT, exit_price REAL, net_pnl REAL, 
                         entry_time TEXT, exit_time TEXT)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS live_scan (
+                        symbol TEXT,
+                        option_type TEXT,
+                        spot REAL,
+                        wall_strike REAL,
+                        dist_pct REAL,
+                        concentration_pct REAL,
+                        dte INTEGER,
+                        status TEXT,
+                        reason TEXT,
+                        updated_at TEXT,
+                        PRIMARY KEY (symbol, option_type))''')
     conn.close()
     run_engine()
