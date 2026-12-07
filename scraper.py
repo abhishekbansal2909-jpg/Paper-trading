@@ -25,7 +25,8 @@ class LiveMarketFetcher:
 
     def get_daily_atr(self, symbol, lookback=7):
         """Fetches last 15 days from Yahoo Finance to calculate 7-day ATR safely."""
-        yf_symbol = f"{symbol}.NS"
+        yf_index_map = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}
+        yf_symbol = yf_index_map.get(symbol, f"{symbol}.NS")
         try:
             df = yf.download(yf_symbol, period="15d", progress=False)
             if df.empty: return None
@@ -41,7 +42,13 @@ class LiveMarketFetcher:
             if not chain:
                 return []
 
-            spot_key = f"NSE:{symbol}"
+            index_spot_map = {
+                "NIFTY": "NSE:NIFTY 50",
+                "BANKNIFTY": "NSE:NIFTY BANK",
+                "FINNIFTY": "NSE:NIFTY FIN SERVICE",
+                "MIDCPNIFTY": "NSE:NIFTY MID SELECT",
+            }
+            spot_key = index_spot_map.get(symbol, f"NSE:{symbol}")
             req_keys = [spot_key] + [f"NFO:{i['tradingsymbol']}" for i in chain]
 
             # Fetch quotes in safe batches (Kite limit is 500 per call)
