@@ -1,3 +1,4 @@
+
 import pandas as pd
 import yfinance as yf
 import time
@@ -12,16 +13,42 @@ class LiveMarketFetcher:
         self.kite = KiteConnect(api_key="gr22tustem7ihfgg")
         self.kite.set_access_token(access_token)
 
-        # Cache all NFO option instruments once at startup
+        # Cache all NFO option and future instruments once at startup
         self.options_by_symbol = {}
+        self.futures_by_symbol = {}
+        self.active_fut_cache = {}  # {symbol: active_future_instrument}
+
         try:
             instruments = self.kite.instruments("NFO")
             for inst in instruments:
-                if inst.get('instrument_type') in ('CE', 'PE'):
-                    name = inst['name']
+                inst_type = inst.get('instrument_type')
+                name = inst['name']
+                if inst_type in ('CE', 'PE'):
                     self.options_by_symbol.setdefault(name, []).append(inst)
+                elif inst_type == 'FUT':
+                    self.futures_by_symbol.setdefault(name, []).append(inst)
         except Exception as e:
             print(f"Failed to load NFO instruments: {e}")
+
+    def _get_active_future(self, symbol, today):
+        """Returns the highest-OI active future for the symbol (cached for the session)."""
+        cached = self.active_fut_cache.get(symbol)
+        if cached and cached['expiry'] >= today:
+            return cached
+
+        futs = [i for i in self.futures_by_symbol.get(symbol, []) if i['expiry'] >= today]
+        if not futs:
+            return None
+
+        fut_keys = [f"NFO:{i['tradingsymbol']}" for i in futs]
+        fut_quotes = self.kite.quote(fut_keys)
+
+        active_fut = max(
+            futs,
+            key=lambda i: fut_quotes.get(f"NFO:{i['tradingsymbol']}", {}).get('oi', 0)
+        )
+        self.active_fut_cache[symbol] = active_fut
+        return active_fut
 
     def get_daily_atr(self, symbol, lookback=7):
         """Fetches last 15 days from Yahoo Finance to calculate 7-day ATR safely."""
@@ -29,27 +56,30 @@ class LiveMarketFetcher:
         yf_symbol = yf_index_map.get(symbol, f"{symbol}.NS")
         try:
             df = yf.download(yf_symbol, period="15d", progress=False)
-            if df.empty: return None
+            if df.empty:
+                return None
             df['Return'] = df['Close'].pct_change().abs() * 100.0
             return df['Return'].rolling(window=lookback).mean().iloc[-1]
         except Exception:
             return None
 
-    def fetch_live_walls(self, symbol, min_oi_threshold=5000):
+    def fetch_live_walls(self, symbol, min_oi_threshold=300):
         try:
             today = datetime.now().date()
-            chain = [i for i in self.options_by_symbol.get(symbol, []) if i['expiry'] >= today]
+            active_fut = self._get_active_future(symbol, today)
+            if not active_fut:
+                return []
+
+            active_expiry = active_fut['expiry']
+            chain = [
+                i for i in self.options_by_symbol.get(symbol, [])
+                if i['expiry'] == active_expiry
+            ]
             if not chain:
                 return []
 
-            index_spot_map = {
-                "NIFTY": "NSE:NIFTY 50",
-                "BANKNIFTY": "NSE:NIFTY BANK",
-                "FINNIFTY": "NSE:NIFTY FIN SERVICE",
-                "MIDCPNIFTY": "NSE:NIFTY MID SELECT",
-            }
-            spot_key = index_spot_map.get(symbol, f"NSE:{symbol}")
-            req_keys = [spot_key] + [f"NFO:{i['tradingsymbol']}" for i in chain]
+            fut_key = f"NFO:{active_fut['tradingsymbol']}"
+            req_keys = [fut_key] + [f"NFO:{i['tradingsymbol']}" for i in chain]
 
             # Fetch quotes in safe batches (Kite limit is 500 per call)
             quotes = {}
@@ -57,11 +87,13 @@ class LiveMarketFetcher:
                 batch = req_keys[idx:idx + 450]
                 quotes.update(self.kite.quote(batch))
 
-            spot = quotes.get(spot_key, {}).get('last_price', 0)
+            spot = quotes.get(fut_key, {}).get('last_price', 0)
             if not spot:
                 return []
 
+            dte = (active_expiry - today).days
             walls = []
+
             for opt_type in ['CE', 'PE']:
                 rows = []
                 for inst in chain:
@@ -70,21 +102,21 @@ class LiveMarketFetcher:
                     q = quotes.get(f"NFO:{inst['tradingsymbol']}", {})
                     lot_size = inst.get('lot_size') or 1
                     oi_contracts = q.get('oi', 0) / lot_size
-                    rows.append((inst['strike'], oi_contracts, inst['expiry']))
+                    rows.append((inst['strike'], oi_contracts))
 
                 if not rows:
                     continue
 
-                total_oi = sum(oi for _, oi, _ in rows)
+                total_oi = sum(oi for _, oi in rows)
                 valid = [r for r in rows if r[1] >= min_oi_threshold]
                 if not valid:
                     continue
 
-                wall_strike, wall_oi, exp_date = max(valid, key=lambda x: x[1])
-                dte = (exp_date - today).days
+                wall_strike, wall_oi = max(valid, key=lambda x: x[1])
 
                 walls.append({
                     'SYMBOL': symbol,
+                    'FUT_SYMBOL': active_fut['tradingsymbol'],
                     'SPOT': spot,
                     'OPTION_TYP': opt_type,
                     'WALL_STRIKE': wall_strike,
@@ -92,7 +124,7 @@ class LiveMarketFetcher:
                     'TOTAL_TYPE_OI': total_oi,
                     'CONCENTRATION': wall_oi / total_oi if total_oi > 0 else 0,
                     'DIST_PCT': abs(((wall_strike - spot) / spot) * 100.0),
-                    'DAYS_TO_EXPIRY': dte  # Feed for engine's DTE filter
+                    'DAYS_TO_EXPIRY': dte
                 })
 
             return walls
