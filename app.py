@@ -4,6 +4,7 @@ import pandas as pd
 import os
 import calendar
 from datetime import datetime, date, timedelta
+from kiteconnect import KiteConnect
 
 st.set_page_config(page_title="V11 Quant Dashboard", layout="wide")
 
@@ -31,6 +32,41 @@ if dte < 8:
 window_start = expiry_date - timedelta(days=22)
 window_end = expiry_date - timedelta(days=8)
 is_active_window = 8 <= dte <= 22
+
+# Dynamic Futures Suffix (e.g., "26DECFUT")
+FUT_SUFFIX = expiry_date.strftime("%y%b").upper() + "FUT"
+KITE_API_KEY = os.getenv("KITE_API_KEY", "gr22tustem7ihfgg")
+
+@st.cache_data(ttl=5, show_spinner=False)
+def fetch_live_futures_ltp(contracts: tuple[str, ...]):
+    """Fetch live NFO futures LTPs in one batched Kite API call."""
+    if not contracts:
+        return {}, None
+
+    # Check common token filenames used by the engine
+    token_path = next(
+        (p for p in ["access_token.txt", "kite_access_token.txt", "kite_token.txt"] if os.path.exists(p)),
+        None,
+    )
+    if not token_path:
+        return {}, "No Kite token file found"
+
+    try:
+        with open(token_path, "r") as f:
+            access_token = f.read().strip()
+        if not access_token:
+            return {}, "Kite token file is empty"
+
+        kite = KiteConnect(api_key=KITE_API_KEY)
+        kite.set_access_token(access_token)
+
+        keys = [f"NFO:{c}" for c in contracts]
+        quotes = kite.ltp(keys)
+        ltp_map = {c: quotes[f"NFO:{c}"]["last_price"] for c in contracts if f"NFO:{c}" in quotes}
+        return ltp_map, None
+    except Exception as e:
+        return {}, str(e)
+
 
 st.subheader("🗓️ Cycle Schedule & DTE Window")
 c1, c2, c3, c4 = st.columns(4)
@@ -66,12 +102,13 @@ st.divider()
 
 # --- 2. LIVE DATABASE TELEMETRY ---
 st.subheader("📡 Live Market Telemetry")
-st.button("🔄 Refresh Data")
+if st.button("🔄 Refresh Data"):
+    fetch_live_futures_ltp.clear()
 
 if os.path.exists("paper_trades.db"):
     try:
         conn = sqlite3.connect("paper_trades.db", timeout=10)
-        
+
         # --- TRADES SECTION ---
         try:
             df = pd.read_sql_query("SELECT * FROM trades", conn)
@@ -81,21 +118,93 @@ if os.path.exists("paper_trades.db"):
         if not df.empty:
             open_trades = df[df['status'] == 'OPEN'].copy()
             closed_trades = df[df['status'] != 'OPEN'].copy()
-            
-            col1, col2, col3 = st.columns(3)
+
+            realized_pnl = float(closed_trades['net_pnl'].sum()) if not closed_trades.empty else 0.0
+            unrealized_pnl_total = 0.0
+            ltp_error = None
+
+            if not open_trades.empty:
+                # Build active futures contract name
+                if 'tradingsymbol' in open_trades.columns and open_trades['tradingsymbol'].notna().all():
+                    open_trades['contract'] = open_trades['tradingsymbol']
+                else:
+                    open_trades['contract'] = open_trades['symbol'].astype(str) + FUT_SUFFIX
+
+                # Fetch live LTPs in one batched call
+                ltp_map, ltp_error = fetch_live_futures_ltp(tuple(open_trades['contract'].unique()))
+                open_trades['ltp'] = open_trades['contract'].map(ltp_map)
+
+                # Calculate Stop-Loss Price (₹) & Live Unrealized PnL (₹ and %)
+                is_buy = open_trades['direction'].str.upper() == 'BUY'
+                open_trades['stop_price'] = open_trades['entry_price'] * (
+                    1 + open_trades['current_stop_pct'].where(is_buy, -open_trades['current_stop_pct'])
+                )
+
+                price_diff = (open_trades['ltp'] - open_trades['entry_price']).where(
+                    is_buy, open_trades['entry_price'] - open_trades['ltp']
+                )
+                open_trades['unrealized_pnl'] = price_diff * open_trades['qty']
+                open_trades['unrealized_pnl_pct'] = (price_diff / open_trades['entry_price']) * 100.0
+                open_trades['stop_display_pct'] = open_trades['current_stop_pct'] * 100.0
+                open_trades['mfe_display_pct'] = open_trades['mfe_pct'] * 100.0
+
+                unrealized_pnl_total = float(open_trades['unrealized_pnl'].sum(skipna=True))
+
+            combined_pnl = realized_pnl + unrealized_pnl_total
+
+            col1, col2, col3, col4, col5 = st.columns(5)
             col1.metric("Active Positions", len(open_trades))
             col2.metric("Closed Trades", len(closed_trades))
-            
-            realized_pnl = closed_trades['net_pnl'].sum() if not closed_trades.empty else 0.0
             col3.metric("Realized PnL (INR)", f"₹ {realized_pnl:,.2f}")
-            
+            col4.metric("Unrealized MTM (INR)", f"₹ {unrealized_pnl_total:,.2f}")
+            col5.metric("Combined PnL (INR)", f"₹ {combined_pnl:,.2f}")
+
+            if ltp_error:
+                st.warning(f"Live LTP feed unavailable ({ltp_error}). Showing saved DB state.")
+
             st.write("### 🟢 Active Open Positions")
             if not open_trades.empty:
-                display_cols = ['symbol', 'direction', 'qty', 'entry_price', 'current_stop_pct', 'mfe_pct', 'tsl_active', 'entry_time']
-                st.dataframe(open_trades[display_cols], use_container_width=True, hide_index=True)
+                display_cols = [
+                    'contract', 'direction', 'qty', 'entry_price', 'ltp',
+                    'unrealized_pnl', 'unrealized_pnl_pct', 'stop_price',
+                    'stop_display_pct', 'mfe_display_pct', 'tsl_active', 'entry_time'
+                ]
+
+                def color_pnl(val):
+                    if pd.isna(val):
+                        return ""
+                    if val > 0:
+                        return "color: #00c853; font-weight: 600;"
+                    if val < 0:
+                        return "color: #ff5252; font-weight: 600;"
+                    return ""
+
+                styled_open = open_trades[display_cols].style.map(
+                    color_pnl, subset=['unrealized_pnl', 'unrealized_pnl_pct']
+                )
+
+                st.dataframe(
+                    styled_open,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "contract": st.column_config.TextColumn("Contract", pinned=True),
+                        "direction": st.column_config.TextColumn("Side"),
+                        "qty": st.column_config.NumberColumn("Qty", format="%d"),
+                        "entry_price": st.column_config.NumberColumn("Entry (₹)", format="₹%.2f"),
+                        "ltp": st.column_config.NumberColumn("Live LTP (₹)", format="₹%.2f"),
+                        "unrealized_pnl": st.column_config.NumberColumn("Unrealized PnL (₹)", format="₹%,.2f"),
+                        "unrealized_pnl_pct": st.column_config.NumberColumn("Unrealized (%)", format="%.2f%%"),
+                        "stop_price": st.column_config.NumberColumn("Stop Loss (₹)", format="₹%.2f"),
+                        "stop_display_pct": st.column_config.NumberColumn("SL (%)", format="%.2f%%"),
+                        "mfe_display_pct": st.column_config.NumberColumn("Peak MFE (%)", format="%.2f%%"),
+                        "tsl_active": st.column_config.NumberColumn("TSL", format="%d"),
+                        "entry_time": st.column_config.TextColumn("Entry Time"),
+                    },
+                )
             else:
                 st.info("No open positions. Engine is hunting.")
-                
+
             st.write("### 🔴 Trade History")
             if not closed_trades.empty:
                 hist_cols = ['symbol', 'direction', 'net_pnl', 'entry_price', 'exit_price', 'status', 'exit_time']
