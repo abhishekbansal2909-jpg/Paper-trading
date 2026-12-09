@@ -23,12 +23,16 @@ ATR_TSL_TRAIL = 1.25
 
 # 3-Tier Loop & Market Timing Settings (IST)
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+MARKET_OPEN_TIME = datetime.time(9, 15)
 MARKET_CLOSE_TIME = datetime.time(15, 45)
 TIER1_EVERY_N = 10   # Check open positions every 10 universe symbols (~10-15s)
 TIER2_EVERY_N = 20   # Check WATCHING symbols every 20 universe symbols (~25-30s)
 
 def now_ist():
     return datetime.datetime.now(IST)
+
+def is_before_market_open():
+    return now_ist().time() < MARKET_OPEN_TIME
 
 def is_market_closed():
     return now_ist().time() >= MARKET_CLOSE_TIME
@@ -353,11 +357,20 @@ def run_tier2_watchlist(watching_symbols):
 # ---------------------------------------------------------
 def run_engine():
     print(f"\n🚀 Engine Active | Universe: {len(DYNAMIC_WATCHLIST)} Symbols | Capital: ₹{AVAILABLE_CAPITAL:,.2f}")
-    print(f"⏰ Auto-stop armed for {MARKET_CLOSE_TIME.strftime('%H:%M')} IST")
+    print(f"⏰ Market window: {MARKET_OPEN_TIME.strftime('%H:%M')} – {MARKET_CLOSE_TIME.strftime('%H:%M')} IST")
     watching_symbols = set()
 
     while True:
         try:
+            if is_before_market_open():
+                print(
+                    f"⏳ [{now_ist().strftime('%H:%M:%S')} IST] Waiting for "
+                    f"{MARKET_OPEN_TIME.strftime('%H:%M')} IST market open...      ",
+                    end="\r", flush=True
+                )
+                time.sleep(15)
+                continue
+
             if is_market_closed():
                 print(f"\n🔔 [{now_ist().strftime('%H:%M:%S')} IST] F&O Market Closed (15:45). Stopping engine cleanly.")
                 break
