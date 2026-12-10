@@ -1,4 +1,3 @@
-cp engine.py engine.py.bak && cat << 'EOF' > engine.py
 import datetime
 import sqlite3
 import time
@@ -476,4 +475,3 @@ if __name__ == "__main__":
                         PRIMARY KEY (symbol, option_type))''')
     conn.close()
     run_engine()
-EOF
