@@ -1,3 +1,4 @@
+cp engine.py engine.py.bak && cat << 'EOF' > engine.py
 import datetime
 import sqlite3
 import time
@@ -7,7 +8,8 @@ from scraper import LiveMarketFetcher
 # ---------------------------------------------------------
 # 1. CAPITAL, SIZING & CONSTRAINTS
 # ---------------------------------------------------------
-AVAILABLE_CAPITAL = 1000000  # ₹10 Lakhs margin pool
+INITIAL_CAPITAL = 1000000.0  # ₹10 Lakhs starting margin pool
+AVAILABLE_CAPITAL = INITIAL_CAPITAL
 fetcher = LiveMarketFetcher()
 
 # V11 Quantitative Backtest Settings
@@ -154,6 +156,22 @@ def update_mfe_and_stop(trade_id, mfe_pct, current_stop_pct, tsl_active):
     except Exception:
         pass
 
+def sync_available_capital():
+    """Recalculates available capital from SQLite: Initial + Realized PnL - Open Locked Margin."""
+    global AVAILABLE_CAPITAL
+    try:
+        conn = sqlite3.connect("paper_trades.db", timeout=10)
+        cursor = conn.cursor()
+        cursor.execute("SELECT COALESCE(SUM(net_pnl), 0.0) FROM trades WHERE status != 'OPEN'")
+        realized_pnl = cursor.fetchone()[0] or 0.0
+        cursor.execute("SELECT COALESCE(SUM(entry_price * qty * 0.20), 0.0) FROM trades WHERE status = 'OPEN'")
+        locked_margin = cursor.fetchone()[0] or 0.0
+        conn.close()
+        AVAILABLE_CAPITAL = INITIAL_CAPITAL + realized_pnl - locked_margin
+    except Exception as e:
+        print(f"[DB ERROR] Failed to sync capital: {e}")
+    return AVAILABLE_CAPITAL
+
 # ---------------------------------------------------------
 # 3. TIER 1: RISK MANAGEMENT & FAST POSITION MONITORING
 # ---------------------------------------------------------
@@ -173,7 +191,6 @@ def calculate_indian_futures_fees(entry_price, exit_price, qty, direction):
 
 def manage_open_positions():
     """Tier 1: Fast batched LTP check on active futures for all open positions."""
-    global AVAILABLE_CAPITAL
     open_trades = get_open_positions()
     if not open_trades:
         return
@@ -240,7 +257,7 @@ def manage_open_positions():
                 print(f"\n[{reason}] {symbol} exited at ₹{spot:.2f} | Net PnL: ₹{net_pnl:,.2f}")
 
                 close_trade_in_db(trade_id, spot, net_pnl)
-                AVAILABLE_CAPITAL += (entry_price * qty * 0.20) + net_pnl
+                sync_available_capital()
 
         except Exception as e:
             print(f"\nError managing position {symbol}: {e}")
@@ -249,8 +266,6 @@ def manage_open_positions():
 # 4. ENTRY EXECUTION & SINGLE-SYMBOL SCANNER
 # ---------------------------------------------------------
 def process_signal(ticker, entry_price, direction, wall_oi_lots=0.0):
-    global AVAILABLE_CAPITAL
-
     open_symbols = [row[1] for row in get_open_positions()]
     if ticker in open_symbols:
         return
@@ -267,8 +282,8 @@ def process_signal(ticker, entry_price, direction, wall_oi_lots=0.0):
     atr_pct = (atr_val / 100.0) if atr_val and atr_val > 0 else 0.02
     initial_stop_pct = -(atr_pct * ATR_STOP_MULTIPLIER)
 
-    AVAILABLE_CAPITAL -= margin_required
     log_trade_to_db(ticker, direction, qty, entry_price, atr_pct, initial_stop_pct, wall_oi_lots)
+    sync_available_capital()
 
 def scan_symbol(symbol):
     """Scans a single symbol, updates live_scan DB, and returns True if it is WATCHING."""
@@ -356,6 +371,7 @@ def run_tier2_watchlist(watching_symbols):
 # 5. MAIN 3-TIER QUANTITATIVE LOOP
 # ---------------------------------------------------------
 def run_engine():
+    sync_available_capital()
     print(f"\n🚀 Engine Active | Universe: {len(DYNAMIC_WATCHLIST)} Symbols | Capital: ₹{AVAILABLE_CAPITAL:,.2f}")
     print(f"⏰ Market window: {MARKET_OPEN_TIME.strftime('%H:%M')} – {MARKET_CLOSE_TIME.strftime('%H:%M')} IST")
     watching_symbols = set()
@@ -460,3 +476,4 @@ if __name__ == "__main__":
                         PRIMARY KEY (symbol, option_type))''')
     conn.close()
     run_engine()
+EOF
